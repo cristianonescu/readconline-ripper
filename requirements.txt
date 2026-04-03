@@ -2,5 +2,5 @@ requests
 beautifulsoup4
 Pillow
 selenium
-customtkinter
+webdriver-manager
 python-docx

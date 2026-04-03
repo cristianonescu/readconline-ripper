@@ -32,7 +32,7 @@ A Python GUI tool that extracts images from web pages and exports them to multip
 ## Installation
 
 ```bash
-git clone https://github.com/YOUR_USERNAME/web-image-extractor.git
+git clone https://github.com/cristianonescu/web-image-extractor.git
 cd web-image-extractor
 
 # Create virtual environment
@@ -49,6 +49,10 @@ pip install -r requirements.txt
 ### GUI Application
 
 ```bash
+# Quick launch (recommended)
+./run.sh
+
+# Or manually
 source .venv/bin/activate
 python3 gui_extract.py
 ```
@@ -178,7 +182,9 @@ python3 batch-extract.py --series "https://example.com/series/name" \
 ├── gui_extract.py      # GUI application (tkinter)
 ├── extract-to-pdf.py   # CLI single-page extractor
 ├── batch-extract.py    # CLI batch/series extractor
+├── run.sh              # Quick launcher (activates venv automatically)
 ├── requirements.txt    # Python dependencies
+├── .gitignore
 └── README.md
 ```
 
