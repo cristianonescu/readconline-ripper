@@ -5,8 +5,11 @@ A Python GUI tool that extracts images from web pages and exports them to multip
 ## Features
 
 - **Two modes**: Single page extraction or batch/series processing
-- **Auto-detect**: Automatically identifies image containers and selectors on any page
-- **Lazy-load handling**: Scrolls through pages to trigger lazy-loaded images via headless Chrome
+- **Auto-detect (both modes)**: One-click detection of image containers, selectors, URL parameters, and issue lists — no manual configuration needed
+- **Smart lazy-load bypass**: Detects and calls the page's own JS image loader function directly, falling back to scroll-based triggering for other sites
+- **Ad blocking**: Automatically dismisses popups, removes ad overlays/iframes, and clears blocking elements before extraction
+- **Multi-server support**: Auto-switches to the best CDN server to avoid 403 errors
+- **Browser cookie forwarding**: Passes the browser session's cookies and user-agent to image downloads for authenticated CDNs
 - **Multiple export formats**:
   - PDF (single file with all pages)
   - PDF (one file per page)
@@ -65,14 +68,32 @@ python3 gui_extract.py
 4. Choose your export format
 5. Click **Start Extraction**
 
-#### Batch / Series Mode
+#### Batch / Series Mode (Auto-detect)
+
+The easiest way — one click configures everything:
+
+1. Select the **Batch / Series** tab
+2. Paste the series/listing page URL
+3. Click **Auto-detect** (~30s) — this will:
+   - Discover all issues/chapters and auto-fill **Link CSS**
+   - Open the first issue to detect **Container CSS** and **Image CSS**
+   - Detect page dropdowns and auto-fill **URL suffix** (quality, reading mode)
+   - Auto-fill the **Issue range** (e.g., `1-49`)
+4. Review the auto-filled settings in the log, adjust if needed
+5. Choose your export format
+6. Click **Start Extraction**
+
+#### Batch / Series Mode (Manual)
+
+If auto-detect doesn't work for your site:
 
 1. Select the **Batch / Series** tab
 2. Paste the series/listing page URL
 3. Click **Discover Issues** to find all available issues/chapters
-4. Optionally set an issue range (e.g., `1-10`) and URL suffix (e.g., `&quality=hq`)
-5. Choose your export format
-6. Click **Start Extraction**
+4. Manually fill in **Container CSS**, **Link CSS**, and **URL suffix**
+5. Optionally set an issue range (e.g., `1-10`)
+6. Choose your export format
+7. Click **Start Extraction**
 
 ### CLI Usage
 
@@ -135,11 +156,18 @@ python3 batch-extract.py --series "https://example.com/series/name" \
 | Link CSS (batch) | `.chapter-list a` or `#chapterlist a` |
 | URL suffix | _(usually not needed)_ |
 
-### Example: Unknown site
+### Example: Unknown site (Single Page)
 
 1. Paste the URL in **Single Page** mode
 2. Click **Auto-detect** — the tool will launch a headless browser, scroll the page, and find the correct container and image count
 3. Review the detected selectors in the log and adjust if needed
+4. Click **Start Extraction**
+
+### Example: Unknown site (Batch)
+
+1. Paste the series URL in **Batch / Series** mode
+2. Click **Auto-detect** — the tool will discover issues, open the first one, detect all selectors, quality settings, and reading mode
+3. All fields are auto-filled — review the log and adjust if needed
 4. Click **Start Extraction**
 
 ## Configuration
@@ -170,10 +198,13 @@ python3 batch-extract.py --series "https://example.com/series/name" \
 ## How It Works
 
 1. **Page loading**: A headless Chrome browser loads the target URL and waits for JavaScript to execute
-2. **Lazy-load triggering**: The browser scrolls through the entire page to trigger lazy-loaded images
-3. **URL collection**: After all images are loaded, their final `src` attributes are collected from the DOM
-4. **Download**: Images are downloaded via direct HTTP requests (bypassing browser CORS restrictions) with proper referer headers
-5. **Export**: Downloaded images are assembled into the chosen output format
+2. **Ad removal**: Iframes, overlay divs, popup modals, and ad containers are removed from the DOM
+3. **Server selection**: If the page offers multiple CDN servers, the tool switches to the most reliable one (avoiding servers that return 403 errors)
+4. **Force image loading**: The tool detects the page's lazy-loading mechanism (e.g., `LoadNextPages()`) and calls it directly to load all images at once, bypassing scroll-position checks. Falls back to simulated scrolling for other sites
+5. **URL collection**: After all images are loaded, their final decoded `src` attributes are collected from the DOM
+6. **Download**: Images are downloaded via direct HTTP requests using the browser's cookies, user-agent, and referer headers to avoid authentication failures
+7. **Retry logic**: Failed downloads (403, timeouts) are retried with alternate referer headers
+8. **Export**: Downloaded images are assembled into the chosen output format
 
 ## Project Structure
 
@@ -215,13 +246,21 @@ It automatically downloads the ChromeDriver version matching your installed Chro
 
 Many sites load images via JavaScript. Switch to the `selenium` method or use `auto` (default).
 
-### Images are placeholders (1x1 pixels)
+### Only a few images extracted (rest are placeholders)
 
-Increase the **scroll pause** time to give lazy-loaded images more time to load. Try 1.0 or 1.5 seconds.
+The tool automatically detects and calls the page's lazy-loading function. If it still only gets a few images:
+- Increase the **scroll pause** to 1.0 or 1.5 seconds
+- The site may use a lazy-loader the tool doesn't recognize yet — open an issue with the URL
 
-### CORS / download errors
+### 403 Forbidden on image downloads
 
-The tool downloads images server-side via `requests`, bypassing browser CORS. If downloads fail, the site may require specific cookies or headers. Try loading the page in the GUI with selenium method first.
+The tool auto-switches to Server 1 and forwards browser cookies. If downloads still fail:
+- The CDN may have rate limiting — increase the **delay** between issues
+- Try again later, as some CDNs use temporary IP-based blocks
+
+### Ads or popups blocking extraction
+
+The tool removes ads automatically, but aggressive sites may still interfere. If extraction returns very few images, the tool will automatically retry with a page reload. If it still fails, try running the same issue again — ad injection can be intermittent.
 
 ## License
 

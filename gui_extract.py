@@ -81,15 +81,26 @@ FORMAT_HINTS = {
 
 
 def _make_chrome_driver():
-    """Create a headless Chrome driver with auto-managed ChromeDriver version."""
+    """Create a headless Chrome driver with auto-managed ChromeDriver version and ad blocking."""
     options = Options()
     options.add_argument("--headless=new")
     options.add_argument("--disable-gpu")
     options.add_argument("--no-sandbox")
     options.add_argument("--window-size=1920,1080")
+    options.add_argument("--disable-popup-blocking")
+    options.add_argument("--disable-notifications")
+    options.add_argument("--disable-extensions")
+    options.add_argument("--disable-infobars")
+    options.add_argument("--disable-dev-shm-usage")
+    # Block ads and popups at the preference level
+    options.add_experimental_option("prefs", {
+        "profile.default_content_setting_values.popups": 2,
+        "profile.default_content_setting_values.notifications": 2,
+        "profile.managed_default_content_settings.images": 1,
+    })
     options.add_argument(
         "--user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36"
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
     )
     if HAS_WDM:
         service = Service(ChromeDriverManager().install())
@@ -98,59 +109,208 @@ def _make_chrome_driver():
         return webdriver.Chrome(options=options)
 
 
+def _dismiss_ads(driver):
+    """Close ad overlays, popups, and click-through blockers."""
+    # Close any overlay/modal by clicking common close buttons
+    close_selectors = [
+        ".close-btn", ".ad-close", "#close", ".modal-close",
+        "[class*='close']", "[id*='close']", ".dismiss",
+        "a[href='#'][onclick]",  # common "close" links
+    ]
+    for sel in close_selectors:
+        try:
+            btns = driver.find_elements(By.CSS_SELECTOR, sel)
+            for btn in btns:
+                if btn.is_displayed():
+                    btn.click()
+                    time.sleep(0.3)
+        except Exception:
+            pass
+
+    # Click "Hide" links that dismiss ad panels
+    try:
+        for link in driver.find_elements(By.LINK_TEXT, "Hide"):
+            if link.is_displayed():
+                link.click()
+                time.sleep(0.3)
+    except Exception:
+        pass
+
+    # Remove ad overlays and iframes via JS
+    driver.execute_script("""
+        // Remove ad iframes
+        document.querySelectorAll('iframe').forEach(f => f.remove());
+        // Remove fixed/absolute positioned overlays likely to be ads
+        document.querySelectorAll('div[style*="position: fixed"], div[style*="position:fixed"]').forEach(el => {
+            if (el.id !== 'divImage' && !el.querySelector('img[src*="rconet"]'))
+                el.remove();
+        });
+        // Remove common ad containers
+        document.querySelectorAll('[class*="ad-"], [class*="ads-"], [id*="ad-"], [id*="ads-"], .adsbygoogle').forEach(el => el.remove());
+        // Remove overlay divs covering the page
+        document.querySelectorAll('div[style*="z-index"]').forEach(el => {
+            var z = parseInt(window.getComputedStyle(el).zIndex);
+            if (z > 1000 && !el.querySelector('img')) el.remove();
+        });
+    """)
+
+
+def _try_switch_server(driver, preferred="Server 1", log_fn=print):
+    """Click the preferred server button if available (Server 1 = rconet, Server 2 = blogspot).
+    Waits for the page to fully reload after switching."""
+    try:
+        # Check if the preferred server is already active (bold/selected)
+        links = driver.find_elements(By.LINK_TEXT, preferred)
+        if not links:
+            links = driver.find_elements(By.PARTIAL_LINK_TEXT, preferred)
+        for link in links:
+            if link.is_displayed():
+                # Check if it's already the active server (some sites bold the active one)
+                parent = link.find_element(By.XPATH, "..")
+                if "selected" in (parent.get_attribute("class") or ""):
+                    log_fn("{} already active".format(preferred))
+                    return True
+
+                log_fn("Switching to {}...".format(preferred))
+                link.click()
+
+                # Wait for page to reload after server switch
+                time.sleep(3)
+                # Wait until LoadNextPages (or similar) is defined again
+                for _ in range(10):
+                    ready = driver.execute_script(
+                        "return typeof LoadNextPages === 'function' "
+                        "|| document.querySelectorAll('#divImage img').length > 0;")
+                    if ready:
+                        break
+                    time.sleep(1)
+                time.sleep(2)
+                return True
+    except Exception as e:
+        log_fn("Server switch failed: {}".format(e))
+    return False
+
+
+def _force_load_all_images(driver, log_fn=print):
+    """Try to force-load all lazy images by calling the page's own loader function."""
+    result = driver.execute_script("""
+        // Method 1: Call LoadNextPages directly (readcomiconline-style sites)
+        if (typeof LoadNextPages === 'function') {
+            var total = document.querySelectorAll('#divImage img').length;
+            LoadNextPages(total + 10);
+            return 'LoadNextPages';
+        }
+        // Method 2: Trigger any lazy-load by replacing blank src with data-src
+        var changed = 0;
+        document.querySelectorAll('img[data-src], img[data-original], img[data-lazy]').forEach(function(img) {
+            var src = img.getAttribute('data-src') || img.getAttribute('data-original') || img.getAttribute('data-lazy');
+            if (src && img.src.includes('blank')) {
+                img.src = src;
+                changed++;
+            }
+        });
+        if (changed > 0) return 'data-attr:' + changed;
+        return 'none';
+    """)
+    if result and result != 'none':
+        log_fn("Force-loaded images via: {}".format(result))
+    return result
+
+
 def extract_images_selenium(url, container_sel, img_sel, min_width, scroll_pause, log_fn=print):
     driver = _make_chrome_driver()
     try:
         log_fn("Loading page: " + url)
         driver.set_page_load_timeout(60)
-        driver.get(url)
-        time.sleep(4)
 
-        # Build CSS selector for images
-        full_selector = ("{} {}".format(container_sel, img_sel)).strip() if container_sel else img_sel
-        images = driver.find_elements(By.CSS_SELECTOR, full_selector)
-        if not images:
-            log_fn("No images matched selector, trying all <img>...")
-            images = driver.find_elements(By.TAG_NAME, "img")
+        def _load_and_extract(attempt_label=""):
+            """Load the page, handle ads/server, force-load images, collect URLs."""
+            if attempt_label:
+                log_fn(attempt_label)
 
-        log_fn("Found {} elements, scrolling to trigger lazy load...".format(len(images)))
+            _dismiss_ads(driver)
+            time.sleep(1)
 
-        # Scroll each image into view to trigger lazy loading
-        for img in images:
-            try:
-                driver.execute_script("arguments[0].scrollIntoView();", img)
+            # Switch to Server 1 (rconet CDN — avoids 403 from blogspot)
+            _try_switch_server(driver, "Server 1", log_fn)
+            _dismiss_ads(driver)
+            time.sleep(1)
+
+            # Force-load all lazy images using the page's own JS loader
+            _force_load_all_images(driver, log_fn)
+            time.sleep(2)
+
+            # Wait for images to actually load (network fetch takes time)
+            for wait_round in range(15):
+                loaded = driver.execute_script("""
+                    var imgs = document.querySelectorAll('#divImage img, img');
+                    var count = 0;
+                    imgs.forEach(function(img) {
+                        if (img.naturalWidth > 100 && !img.src.includes('blank.gif')) count++;
+                    });
+                    return count;
+                """)
+                if loaded >= 10:
+                    break
+                if wait_round > 0 and wait_round % 3 == 0:
+                    # Re-trigger force load in case it needs another push
+                    _force_load_all_images(driver, log_fn)
+                time.sleep(1)
+
+            # Also do a scroll pass for any scroll-triggered loaders
+            page_height = driver.execute_script("return document.body.scrollHeight")
+            pos = 0
+            while pos < page_height:
+                pos += 800
+                driver.execute_script("window.scrollTo(0, {});".format(pos))
                 time.sleep(scroll_pause)
-            except Exception:
-                pass
+            time.sleep(1)
+            _force_load_all_images(driver, log_fn)
+            time.sleep(2)
 
-        # Scroll back to top and do a final full-page scroll to catch stragglers
-        driver.execute_script("window.scrollTo(0, 0);")
-        time.sleep(1)
-        page_height = driver.execute_script("return document.body.scrollHeight")
-        pos = 0
-        while pos < page_height:
-            pos += 800
-            driver.execute_script("window.scrollTo(0, {});".format(pos))
-            time.sleep(0.3)
-        time.sleep(2)
+            # Collect URLs
+            full_selector = ("{} {}".format(container_sel, img_sel)).strip() if container_sel else img_sel
+            images = driver.find_elements(By.CSS_SELECTOR, full_selector)
+            if not images:
+                images = driver.find_elements(By.TAG_NAME, "img")
 
-        # Re-find elements after loading
-        images = driver.find_elements(By.CSS_SELECTOR, full_selector)
-        if not images:
-            images = driver.find_elements(By.TAG_NAME, "img")
+            urls = []
+            for img in images:
+                src = img.get_attribute("src") or ""
+                nw = driver.execute_script("return arguments[0].naturalWidth;", img)
+                if src and nw and nw >= min_width and "blank.gif" not in src:
+                    if src not in urls:
+                        urls.append(src)
 
-        image_urls = []
-        for img in images:
-            src = img.get_attribute("src") or ""
-            natural_width = driver.execute_script("return arguments[0].naturalWidth;", img)
-            if src and natural_width and natural_width >= min_width and "blank.gif" not in src:
-                if src not in image_urls:
-                    image_urls.append(src)
+            log_fn("Collected {} image URLs".format(len(urls)))
+            return urls
 
-        log_fn("Collected {} image URLs".format(len(image_urls)))
+        # First attempt
+        driver.get(url)
+        time.sleep(5)
+        image_urls = _load_and_extract()
+
+        # Retry with reload if too few images
+        if len(image_urls) < 5:
+            log_fn("Only {} images, retrying with reload...".format(len(image_urls)))
+            driver.refresh()
+            time.sleep(6)
+            image_urls = _load_and_extract("Retry attempt...")
+
+        # Also grab cookies from the browser session for download auth
+        cookies = {c["name"]: c["value"] for c in driver.get_cookies()}
+        # Store on the function for the downloader to use
+        extract_images_selenium._last_cookies = cookies
+        extract_images_selenium._last_user_agent = driver.execute_script(
+            "return navigator.userAgent;")
+
         return image_urls
     finally:
         driver.quit()
+
+# Initialize cookie storage
+extract_images_selenium._last_cookies = {}
+extract_images_selenium._last_user_agent = ""
 
 
 def detect_page_selectors(url, log_fn=print):
@@ -312,23 +472,54 @@ def discover_issues(series_url, link_sel, session, log_fn=print):
 
 def download_images(image_urls, referer, log_fn=print):
     session = requests.Session()
+
+    # Use the browser's user-agent and cookies if available (avoids 403)
+    ua = extract_images_selenium._last_user_agent or (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
+    )
     session.headers.update({
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+        "User-Agent": ua,
         "Referer": referer,
         "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9",
+        "Sec-Fetch-Dest": "image",
+        "Sec-Fetch-Mode": "no-cors",
+        "Sec-Fetch-Site": "cross-site",
     })
+    # Apply browser cookies
+    for name, value in extract_images_selenium._last_cookies.items():
+        session.cookies.set(name, value)
+
     images = []
     for i, url in enumerate(image_urls):
-        try:
-            log_fn("  Downloading image {}/{}...".format(i + 1, len(image_urls)))
-            resp = session.get(url, timeout=30)
-            resp.raise_for_status()
-            img = Image.open(io.BytesIO(resp.content))
-            if img.mode in ("RGBA", "P", "LA"):
-                img = img.convert("RGB")
-            images.append(img)
-        except Exception as e:
-            log_fn("  [!] Failed image {}: {}".format(i + 1, e))
+        # Try up to 2 times with different referers
+        last_err = None
+        for attempt in range(2):
+            try:
+                log_fn("  Downloading image {}/{}...".format(i + 1, len(image_urls)))
+                if attempt == 1:
+                    # Retry with the image's own domain as referer
+                    from urllib.parse import urlparse
+                    parsed = urlparse(url)
+                    session.headers["Referer"] = "{}://{}".format(parsed.scheme, parsed.netloc)
+                resp = session.get(url, timeout=30)
+                resp.raise_for_status()
+                img = Image.open(io.BytesIO(resp.content))
+                if img.mode in ("RGBA", "P", "LA"):
+                    img = img.convert("RGB")
+                images.append(img)
+                last_err = None
+                break
+            except Exception as e:
+                last_err = e
+                if attempt == 0 and "403" in str(e):
+                    log_fn("  [!] 403 on attempt 1, retrying with alt referer...")
+                    continue
+                break
+        if last_err:
+            log_fn("  [!] Failed image {}: {}".format(i + 1, last_err))
+
     return images
 
 
@@ -632,8 +823,11 @@ class App(tk.Tk):
 
     def _build_batch_tab(self, parent):
         ttk.Label(parent, text="Series URL:").pack(anchor="w")
-        self.series_url = ttk.Entry(parent)
-        self.series_url.pack(fill="x", pady=(4, 6))
+        r1 = ttk.Frame(parent)
+        r1.pack(fill="x", pady=(4, 6))
+        self.series_url = ttk.Entry(r1)
+        self.series_url.pack(side="left", fill="x", expand=True, padx=(0, 6))
+        ttk.Button(r1, text="Auto-detect", command=self._on_batch_autodetect).pack(side="left")
 
         r2 = ttk.Frame(parent)
         r2.pack(fill="x", pady=(0, 4))
@@ -653,6 +847,8 @@ class App(tk.Tk):
         ttk.Button(r3, text="Discover Issues", command=self._on_discover).pack(side="left")
         self.issue_count_label = ttk.Label(r3, text="")
         self.issue_count_label.pack(side="left", padx=10)
+        self.batch_detect_label = ttk.Label(parent, text="", style="Hint.TLabel")
+        self.batch_detect_label.pack(anchor="w", pady=(4, 0))
 
     def _update_format_hint(self, *_):
         hint = FORMAT_HINTS.get(self.format_var.get(), "")
@@ -729,6 +925,116 @@ class App(tk.Tk):
             except Exception as e:
                 self._log("[!] Auto-detect failed: {}".format(e))
                 self.detect_label.configure(text="Detection failed")
+
+        threading.Thread(target=run, daemon=True).start()
+
+    def _on_batch_autodetect(self):
+        url = self.series_url.get().strip()
+        if not url:
+            messagebox.showwarning("Input required", "Enter a series URL first.")
+            return
+        if not HAS_SELENIUM:
+            messagebox.showwarning("Selenium required", "Auto-detect needs selenium.")
+            return
+
+        self.batch_detect_label.configure(text="Auto-detecting... (this takes ~30s)")
+
+        def run():
+            try:
+                # Step 1: Discover issues from series page
+                self._log("Step 1/3: Discovering issues...")
+                session = requests.Session()
+                session.headers["User-Agent"] = (
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
+
+                # Try common link selectors to find the best one
+                best_sel = ""
+                best_issues = []
+                for sel in ["table.listing a", ".chapter-list a", ".list-chapter a",
+                            "#chapterlist a", ".chapters a", ".issue-list a", ""]:
+                    issues = discover_issues(url, sel, session, log_fn=lambda m: None)
+                    if len(issues) > len(best_issues):
+                        best_issues = issues
+                        best_sel = sel
+
+                if best_sel:
+                    self.link_sel.delete(0, "end")
+                    self.link_sel.insert(0, best_sel)
+                    self._log("  Link selector: '{}' ({} issues)".format(best_sel, len(best_issues)))
+
+                self._discovered_issues = best_issues
+                self.issue_count_label.configure(
+                    text="{} issues found".format(len(best_issues)))
+
+                for i, iss in enumerate(best_issues, 1):
+                    num = _extract_issue_number(iss["title"])
+                    num_str = " (#{})".format(num) if num is not None else ""
+                    self._log("  {:3d}. {}{}".format(i, iss["title"], num_str))
+
+                if not best_issues:
+                    self.batch_detect_label.configure(text="No issues found")
+                    return
+
+                # Step 2: Open the first issue page to detect selectors
+                self._log("\nStep 2/3: Detecting selectors from first issue...")
+                first_url = best_issues[0]["url"]
+                result = detect_page_selectors(first_url, log_fn=self._log)
+
+                if result["container"]:
+                    self.container_sel.delete(0, "end")
+                    self.container_sel.insert(0, result["container"])
+                self.img_sel.delete(0, "end")
+                self.img_sel.insert(0, result["img_sel"])
+
+                # Step 3: Detect URL suffix from page dropdowns
+                self._log("\nStep 3/3: Detecting URL parameters...")
+                suffix_parts = []
+                for s in result.get("selects", []):
+                    name = (s.get("name") or "").lower()
+                    opts = s.get("options", [])
+                    # Auto-select quality
+                    if "quality" in name:
+                        for opt in opts:
+                            if "high" in opt.lower():
+                                suffix_parts.append("quality=hq")
+                                self._log("  Quality: High quality")
+                                break
+                    # Auto-select reading mode (all pages)
+                    if "readtype" in name or "reading" in name:
+                        for opt in opts:
+                            if "all" in opt.lower():
+                                suffix_parts.append("readType=1")
+                                self._log("  Reading mode: All pages")
+                                break
+                    # Log other dropdowns
+                    if name and "quality" not in name and "readtype" not in name:
+                        self._log("  Dropdown '{}': {}".format(
+                            name, ", ".join(opts[:8])))
+
+                if suffix_parts:
+                    suffix = "&".join(suffix_parts)
+                    self.url_suffix.delete(0, "end")
+                    self.url_suffix.insert(0, "&" + suffix)
+
+                # Set issue range
+                nums = [_extract_issue_number(i["title"]) for i in best_issues]
+                nums = [n for n in nums if n is not None]
+                if nums:
+                    range_str = "{}-{}".format(min(nums), max(nums))
+                    self.issue_range.delete(0, "end")
+                    self.issue_range.insert(0, range_str)
+                    self._log("  Issue range: {}".format(range_str))
+
+                self.batch_detect_label.configure(
+                    text="Done! {} issues, container='{}', {} images on first page".format(
+                        len(best_issues),
+                        result["container"] or "page",
+                        result["image_count"]))
+                self._log("\nAuto-detect complete. Review settings and click 'Start Extraction'.")
+
+            except Exception as e:
+                self._log("[!] Auto-detect failed: {}".format(e))
+                self.batch_detect_label.configure(text="Detection failed")
 
         threading.Thread(target=run, daemon=True).start()
 
