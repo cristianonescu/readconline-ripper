@@ -6,7 +6,8 @@ A Python GUI tool that extracts images from web pages and exports them to multip
 
 - **Two modes**: Single page extraction or batch/series processing
 - **Auto-detect (both modes)**: One-click detection of image containers, selectors, URL parameters, and issue lists — no manual configuration needed
-- **Smart lazy-load bypass**: Detects and calls the page's own JS image loader function directly, falling back to scroll-based triggering for other sites
+- **Page-by-page extraction** (primary): Navigates each page individually via the page selector dropdown — no lazy-loading issues, no skipped pages
+- **All-pages fallback**: For sites without a page selector, detects and calls the page's JS image loader directly, with scroll-based triggering as a last resort
 - **Ad blocking**: Automatically dismisses popups, removes ad overlays/iframes, and clears blocking elements before extraction
 - **Multi-server support**: Auto-switches to the best CDN server to avoid 403 errors
 - **Browser cookie forwarding**: Passes the browser session's cookies and user-agent to image downloads for authenticated CDNs
@@ -77,7 +78,7 @@ The easiest way — one click configures everything:
 3. Click **Auto-detect** (~30s) — this will:
    - Discover all issues/chapters and auto-fill **Link CSS**
    - Open the first issue to detect **Container CSS** and **Image CSS**
-   - Detect page dropdowns and auto-fill **URL suffix** (quality, reading mode)
+   - Detect page dropdowns and auto-fill **URL suffix** (quality setting; reading mode is set to page-by-page automatically)
    - Auto-fill the **Issue range** (e.g., `1-49`)
 4. Review the auto-filled settings in the log, adjust if needed
 5. Choose your export format
@@ -141,11 +142,11 @@ python3 batch-extract.py --series "https://example.com/series/name" \
 | Link CSS (batch) | `table.listing a` |
 | Issue range | `1-10` (or leave blank for all) |
 | Delay (s) | `2` |
-| URL suffix | `&quality=hq&readType=1` |
+| URL suffix | `&quality=hq` |
 | Container CSS | `#divImage` |
 | Image CSS | `img` |
 
-> **Tip:** The `readType=1` suffix sets "All pages" mode so all images load on a single page. The `quality=hq` suffix requests high-quality images.
+> **Tip:** The tool automatically uses page-by-page mode (`readType=0`) for reliable extraction. The `quality=hq` suffix requests high-quality images. You don't need to set `readType` manually — the tool handles it.
 
 ### Example: Manga reader site
 
@@ -197,11 +198,11 @@ python3 batch-extract.py --series "https://example.com/series/name" \
 
 ## How It Works
 
-1. **Page loading**: A headless Chrome browser loads the target URL and waits for JavaScript to execute
+1. **Page loading**: A headless Chrome browser loads the target URL in page-by-page mode (`readType=0`) and waits for JavaScript to execute
 2. **Ad removal**: Iframes, overlay divs, popup modals, and ad containers are removed from the DOM
 3. **Server selection**: If the page offers multiple CDN servers, the tool switches to the most reliable one (avoiding servers that return 403 errors)
-4. **Force image loading**: The tool detects the page's lazy-loading mechanism (e.g., `LoadNextPages()`) and calls it directly to load all images at once, bypassing scroll-position checks. Falls back to simulated scrolling for other sites
-5. **URL collection**: After all images are loaded, their final decoded `src` attributes are collected from the DOM
+4. **Page-by-page extraction** (primary): The tool reads the page selector dropdown to get the total page count, then iterates through each page collecting one image at a time. Each page loads a single full-resolution image with no lazy-loading complications. Failed pages are retried automatically
+5. **All-pages fallback**: For sites without a page selector, the tool falls back to loading all images at once by calling the page's own lazy-loading function (e.g., `LoadNextPages()`) directly, bypassing scroll-position checks. Falls back further to simulated scrolling
 6. **Download**: Images are downloaded via direct HTTP requests using the browser's cookies, user-agent, and referer headers to avoid authentication failures
 7. **Retry logic**: Failed downloads (403, timeouts) are retried with alternate referer headers
 8. **Export**: Downloaded images are assembled into the chosen output format
@@ -248,9 +249,10 @@ Many sites load images via JavaScript. Switch to the `selenium` method or use `a
 
 ### Only a few images extracted (rest are placeholders)
 
-The tool automatically detects and calls the page's lazy-loading function. If it still only gets a few images:
-- Increase the **scroll pause** to 1.0 or 1.5 seconds
-- The site may use a lazy-loader the tool doesn't recognize yet — open an issue with the URL
+The tool now uses page-by-page mode by default, which avoids most lazy-loading issues. If you still get incomplete results:
+- Make sure the URL doesn't force `readType=1` — the tool will auto-switch to `readType=0` but a conflicting URL suffix could interfere
+- Increase the **scroll pause** to 1.0 or 1.5 seconds for the all-pages fallback
+- The site may use a page selector the tool doesn't recognize yet — open an issue with the URL
 
 ### 403 Forbidden on image downloads
 

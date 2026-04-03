@@ -217,89 +217,188 @@ def _force_load_all_images(driver, log_fn=print):
     return result
 
 
+def _extract_page_by_page(driver, container_sel, img_sel, min_width, log_fn=print):
+    """Extract images one page at a time using the page selector dropdown.
+    More reliable than all-pages mode — no lazy-loading issues."""
+
+    # Check if page selector exists
+    has_select = driver.execute_script(
+        "return document.getElementById('selectPage') !== null;")
+    if not has_select:
+        return None  # Not a page-by-page site, caller should use all-pages mode
+
+    total_pages = driver.execute_script(
+        "return document.getElementById('selectPage').options.length;")
+    log_fn("Page-by-page mode: {} pages detected".format(total_pages))
+
+    image_urls = []
+    for page_num in range(1, total_pages + 1):
+        # Navigate to page via the select dropdown
+        # Use native JS event dispatch as jQuery may not always be available
+        driver.execute_script("""
+            var sel = document.getElementById('selectPage');
+            sel.value = '{}';
+            if (typeof jQuery !== 'undefined' && typeof $ === 'function') {{
+                try {{ $(sel).trigger('change'); }} catch(e) {{}}
+            }}
+            sel.dispatchEvent(new Event('change', {{ bubbles: true }}));
+        """.format(page_num))
+        time.sleep(1.5)
+
+        # Wait for the big image to load
+        for _ in range(10):
+            loaded = driver.execute_script("""
+                var imgs = document.querySelectorAll('{}');
+                for (var i = 0; i < imgs.length; i++) {{
+                    if (imgs[i].naturalWidth > 500 && !imgs[i].src.includes('blank.gif'))
+                        return imgs[i].src;
+                }}
+                return '';
+            """.format(
+                ("{} {}".format(container_sel, img_sel)).strip() if container_sel else "img"
+            ))
+            if loaded:
+                break
+            time.sleep(0.5)
+
+        if loaded and loaded not in image_urls:
+            image_urls.append(loaded)
+            if page_num % 5 == 0 or page_num == total_pages:
+                log_fn("  Page {}/{} collected".format(page_num, total_pages))
+        else:
+            log_fn("  [!] Page {}: no image found, retrying...".format(page_num))
+            # Retry: re-trigger the page change and wait longer
+            driver.execute_script("""
+                var sel = document.getElementById('selectPage');
+                sel.value = '{}';
+                if (typeof jQuery !== 'undefined' && typeof $ === 'function') {{
+                    try {{ $(sel).trigger('change'); }} catch(e) {{}}
+                }}
+                sel.dispatchEvent(new Event('change', {{ bubbles: true }}));
+            """.format(page_num))
+            time.sleep(3)
+            for _ in range(8):
+                loaded = driver.execute_script("""
+                    var imgs = document.querySelectorAll('#divImage img, img');
+                    for (var i = 0; i < imgs.length; i++) {
+                        if (imgs[i].naturalWidth > 500 && !imgs[i].src.includes('blank.gif'))
+                            return imgs[i].src;
+                    }
+                    return '';
+                """)
+                if loaded and loaded not in image_urls:
+                    break
+                time.sleep(1)
+            if loaded and loaded not in image_urls:
+                image_urls.append(loaded)
+                log_fn("  Page {}/{} collected (retry)".format(page_num, total_pages))
+            else:
+                log_fn("  [!] Page {}: skipped".format(page_num))
+
+    log_fn("Collected {} image URLs (page-by-page)".format(len(image_urls)))
+    return image_urls
+
+
+def _extract_all_pages(driver, container_sel, img_sel, min_width, scroll_pause, log_fn=print):
+    """Extract images from all-pages mode using force-load. Fallback method."""
+
+    _dismiss_ads(driver)
+    time.sleep(1)
+    _try_switch_server(driver, "Server 1", log_fn)
+    _dismiss_ads(driver)
+    time.sleep(1)
+
+    _force_load_all_images(driver, log_fn)
+    time.sleep(2)
+
+    for wait_round in range(15):
+        loaded = driver.execute_script("""
+            var imgs = document.querySelectorAll('#divImage img, img');
+            var count = 0;
+            imgs.forEach(function(img) {
+                if (img.naturalWidth > 100 && !img.src.includes('blank.gif')) count++;
+            });
+            return count;
+        """)
+        if loaded >= 10:
+            break
+        if wait_round > 0 and wait_round % 3 == 0:
+            _force_load_all_images(driver, log_fn)
+        time.sleep(1)
+
+    page_height = driver.execute_script("return document.body.scrollHeight")
+    pos = 0
+    while pos < page_height:
+        pos += 800
+        driver.execute_script("window.scrollTo(0, {});".format(pos))
+        time.sleep(scroll_pause)
+    time.sleep(1)
+    _force_load_all_images(driver, log_fn)
+    time.sleep(2)
+
+    full_selector = ("{} {}".format(container_sel, img_sel)).strip() if container_sel else img_sel
+    images = driver.find_elements(By.CSS_SELECTOR, full_selector)
+    if not images:
+        images = driver.find_elements(By.TAG_NAME, "img")
+
+    urls = []
+    for img in images:
+        src = img.get_attribute("src") or ""
+        nw = driver.execute_script("return arguments[0].naturalWidth;", img)
+        if src and nw and nw >= min_width and "blank.gif" not in src:
+            if src not in urls:
+                urls.append(src)
+
+    log_fn("Collected {} image URLs (all-pages)".format(len(urls)))
+    return urls
+
+
 def extract_images_selenium(url, container_sel, img_sel, min_width, scroll_pause, log_fn=print):
     driver = _make_chrome_driver()
     try:
-        log_fn("Loading page: " + url)
+        # Force page-by-page mode (readType=0) for reliability
+        import re as _re
+        page_url = _re.sub(r'readType=\d+', 'readType=0', url)
+        if 'readType=' not in page_url:
+            sep = '&' if '?' in page_url else '?'
+            page_url += sep + 'readType=0'
+
+        log_fn("Loading page: " + page_url)
         driver.set_page_load_timeout(60)
-
-        def _load_and_extract(attempt_label=""):
-            """Load the page, handle ads/server, force-load images, collect URLs."""
-            if attempt_label:
-                log_fn(attempt_label)
-
-            _dismiss_ads(driver)
-            time.sleep(1)
-
-            # Switch to Server 1 (rconet CDN — avoids 403 from blogspot)
-            _try_switch_server(driver, "Server 1", log_fn)
-            _dismiss_ads(driver)
-            time.sleep(1)
-
-            # Force-load all lazy images using the page's own JS loader
-            _force_load_all_images(driver, log_fn)
-            time.sleep(2)
-
-            # Wait for images to actually load (network fetch takes time)
-            for wait_round in range(15):
-                loaded = driver.execute_script("""
-                    var imgs = document.querySelectorAll('#divImage img, img');
-                    var count = 0;
-                    imgs.forEach(function(img) {
-                        if (img.naturalWidth > 100 && !img.src.includes('blank.gif')) count++;
-                    });
-                    return count;
-                """)
-                if loaded >= 10:
-                    break
-                if wait_round > 0 and wait_round % 3 == 0:
-                    # Re-trigger force load in case it needs another push
-                    _force_load_all_images(driver, log_fn)
-                time.sleep(1)
-
-            # Also do a scroll pass for any scroll-triggered loaders
-            page_height = driver.execute_script("return document.body.scrollHeight")
-            pos = 0
-            while pos < page_height:
-                pos += 800
-                driver.execute_script("window.scrollTo(0, {});".format(pos))
-                time.sleep(scroll_pause)
-            time.sleep(1)
-            _force_load_all_images(driver, log_fn)
-            time.sleep(2)
-
-            # Collect URLs
-            full_selector = ("{} {}".format(container_sel, img_sel)).strip() if container_sel else img_sel
-            images = driver.find_elements(By.CSS_SELECTOR, full_selector)
-            if not images:
-                images = driver.find_elements(By.TAG_NAME, "img")
-
-            urls = []
-            for img in images:
-                src = img.get_attribute("src") or ""
-                nw = driver.execute_script("return arguments[0].naturalWidth;", img)
-                if src and nw and nw >= min_width and "blank.gif" not in src:
-                    if src not in urls:
-                        urls.append(src)
-
-            log_fn("Collected {} image URLs".format(len(urls)))
-            return urls
-
-        # First attempt
-        driver.get(url)
+        driver.get(page_url)
         time.sleep(5)
-        image_urls = _load_and_extract()
 
-        # Retry with reload if too few images
-        if len(image_urls) < 5:
-            log_fn("Only {} images, retrying with reload...".format(len(image_urls)))
-            driver.refresh()
-            time.sleep(6)
-            image_urls = _load_and_extract("Retry attempt...")
+        _dismiss_ads(driver)
+        time.sleep(1)
+        _try_switch_server(driver, "Server 1", log_fn)
+        _dismiss_ads(driver)
+        time.sleep(1)
 
-        # Also grab cookies from the browser session for download auth
+        # Try page-by-page extraction first (most reliable)
+        image_urls = _extract_page_by_page(
+            driver, container_sel, img_sel, min_width, log_fn)
+
+        # If page-by-page didn't work (no page selector), fall back to all-pages
+        if image_urls is None:
+            log_fn("No page selector found, switching to all-pages mode...")
+            all_url = _re.sub(r'readType=\d+', 'readType=1', url)
+            if 'readType=' not in all_url:
+                sep = '&' if '?' in all_url else '?'
+                all_url += sep + 'readType=1'
+            driver.get(all_url)
+            time.sleep(5)
+            image_urls = _extract_all_pages(
+                driver, container_sel, img_sel, min_width, scroll_pause, log_fn)
+
+            if len(image_urls) < 5:
+                log_fn("Only {} images, retrying...".format(len(image_urls)))
+                driver.refresh()
+                time.sleep(6)
+                image_urls = _extract_all_pages(
+                    driver, container_sel, img_sel, min_width, scroll_pause, log_fn)
+
+        # Grab cookies for download auth
         cookies = {c["name"]: c["value"] for c in driver.get_cookies()}
-        # Store on the function for the downloader to use
         extract_images_selenium._last_cookies = cookies
         extract_images_selenium._last_user_agent = driver.execute_script(
             "return navigator.userAgent;")
@@ -999,13 +1098,10 @@ class App(tk.Tk):
                                 suffix_parts.append("quality=hq")
                                 self._log("  Quality: High quality")
                                 break
-                    # Auto-select reading mode (all pages)
+                    # Auto-select reading mode (page-by-page for reliability)
                     if "readtype" in name or "reading" in name:
-                        for opt in opts:
-                            if "all" in opt.lower():
-                                suffix_parts.append("readType=1")
-                                self._log("  Reading mode: All pages")
-                                break
+                        suffix_parts.append("readType=0")
+                        self._log("  Reading mode: Page-by-page (most reliable)")
                     # Log other dropdowns
                     if name and "quality" not in name and "readtype" not in name:
                         self._log("  Dropdown '{}': {}".format(
