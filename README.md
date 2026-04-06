@@ -19,8 +19,11 @@ A Python GUI tool that extracts images from web pages and exports them to multip
   - DOCX (Word document, one image per page)
   - HTML (offline viewer with dark theme)
   - CBZ (Comic Book ZIP archive)
-- **Batch processing**: Discover all issues/chapters from a series page, filter by range, and extract them all
-- **Smart issue detection**: Correctly parses issue numbers from titles like "Series Name (2022) Issue #49"
+- **Batch processing**: Discover all issues/chapters directly from the series page listing, filter by range, and extract them all
+- **Parallel batch processing**: Download and convert multiple issues simultaneously with configurable worker count (1-8)
+- **Segmented progress bar**: Visual batch progress with one color-coded segment per issue — green (done), blue (in progress), red (failed), gray (pending/skipped). Hover any segment to see the issue title and status
+- **Quality selector**: Choose between High and Low quality from a dropdown
+- **Smart issue detection**: Correctly parses issue numbers from titles like "Series Name (2022) Issue #49", preserves the page's original listing order
 - **Skip existing**: Resumes interrupted batch jobs by skipping already-exported files
 
 ## Screenshots
@@ -76,13 +79,14 @@ The easiest way — one click configures everything:
 1. Select the **Batch / Series** tab
 2. Paste the series/listing page URL
 3. Click **Auto-detect** (~30s) — this will:
-   - Discover all issues/chapters and auto-fill **Link CSS**
+   - Discover all issues/chapters directly from the page listing and auto-fill **Link CSS**
    - Open the first issue to detect **Container CSS** and **Image CSS**
-   - Detect page dropdowns and auto-fill **URL suffix** (quality setting; reading mode is set to page-by-page automatically)
-   - Auto-fill the **Issue range** (e.g., `1-49`)
+   - Detect quality options and set the **Quality** dropdown
+   - Reading mode is set to page-by-page automatically for reliability
 4. Review the auto-filled settings in the log, adjust if needed
-5. Choose your export format
-6. Click **Start Extraction**
+5. Select **Quality** (High/Low) and **Parallel workers** (1-8)
+6. Choose your export format
+7. Click **Start Extraction** — the segmented progress bar will show real-time status for each issue
 
 #### Batch / Series Mode (Manual)
 
@@ -91,10 +95,11 @@ If auto-detect doesn't work for your site:
 1. Select the **Batch / Series** tab
 2. Paste the series/listing page URL
 3. Click **Discover Issues** to find all available issues/chapters
-4. Manually fill in **Container CSS**, **Link CSS**, and **URL suffix**
-5. Optionally set an issue range (e.g., `1-10`)
-6. Choose your export format
-7. Click **Start Extraction**
+4. Manually fill in **Container CSS**, **Link CSS**, and optionally **URL suffix**
+5. Select **Quality** and **Parallel workers**
+6. Optionally set an issue range (e.g., `1-10`)
+7. Choose your export format
+8. Click **Start Extraction**
 
 ### CLI Usage
 
@@ -140,13 +145,13 @@ python3 batch-extract.py --series "https://example.com/series/name" \
 |-------|-------|
 | Series URL | `https://example.com/comic/SeriesName/` |
 | Link CSS (batch) | `table.listing a` |
-| Issue range | `1-10` (or leave blank for all) |
-| Delay (s) | `2` |
-| URL suffix | `&quality=hq` |
+| Issue range | leave blank for all, or e.g. `1-10` |
 | Container CSS | `#divImage` |
 | Image CSS | `img` |
+| Quality | `High quality` (dropdown) |
+| Parallel workers | `3` (1-8) |
 
-> **Tip:** The tool automatically uses page-by-page mode (`readType=0`) for reliable extraction. The `quality=hq` suffix requests high-quality images. You don't need to set `readType` manually — the tool handles it.
+> **Tip:** The tool automatically uses page-by-page mode for reliable extraction. Quality is set via the dropdown — no need to add it to the URL suffix. The issue list comes directly from the series page, so you get exactly what the site has.
 
 ### Example: Manga reader site
 
@@ -185,10 +190,11 @@ python3 batch-extract.py --series "https://example.com/series/name" \
 
 | Parameter | Default | Description |
 |-----------|---------|-------------|
+| Quality | High quality | Image quality level — `High quality` or `Low quality` |
+| Parallel workers | 3 | Number of issues to process simultaneously in batch mode (1-8) |
 | Min img width | 100 | Minimum pixel width to filter out icons/placeholders |
 | Scroll pause | 0.5 | Seconds to wait between scroll steps for lazy loading |
 | Method | auto | `auto` (tries selenium, falls back to source), `selenium`, or `source` |
-| Delay | 2 | Seconds between issues in batch mode |
 
 ### Extraction Methods
 
@@ -206,6 +212,7 @@ python3 batch-extract.py --series "https://example.com/series/name" \
 6. **Download**: Images are downloaded via direct HTTP requests using the browser's cookies, user-agent, and referer headers to avoid authentication failures
 7. **Retry logic**: Failed downloads (403, timeouts) are retried with alternate referer headers
 8. **Export**: Downloaded images are assembled into the chosen output format
+9. **Parallel batch** (batch mode): Multiple issues are processed simultaneously using a thread pool. Each issue gets its own headless Chrome instance. The segmented progress bar updates in real time — each segment turns blue when a worker starts an issue, green on success, or red on failure
 
 ## Project Structure
 
@@ -257,7 +264,7 @@ The tool now uses page-by-page mode by default, which avoids most lazy-loading i
 ### 403 Forbidden on image downloads
 
 The tool auto-switches to Server 1 and forwards browser cookies. If downloads still fail:
-- The CDN may have rate limiting — increase the **delay** between issues
+- The CDN may have rate limiting — reduce **parallel workers** to 1-2
 - Try again later, as some CDNs use temporary IP-based blocks
 
 ### Ads or popups blocking extraction

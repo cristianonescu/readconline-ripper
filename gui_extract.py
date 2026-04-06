@@ -15,6 +15,7 @@ import re
 import threading
 import time
 import tkinter as tk
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from tkinter import ttk, filedialog, messagebox, scrolledtext
 from pathlib import Path
 from urllib.parse import urljoin
@@ -55,6 +56,16 @@ EXPORT_FORMATS = [
     "HTML",
     "CBZ (comic archive)",
 ]
+
+QUALITY_OPTIONS = [
+    "High quality",
+    "Low quality",
+]
+
+QUALITY_KEYS = {
+    "High quality": "hq",
+    "Low quality": "lq",
+}
 
 FORMAT_KEYS = {
     "PDF (single file)":   "pdf_single",
@@ -534,23 +545,28 @@ def _extract_issue_number(title):
 
 
 def discover_issues(series_url, link_sel, session, log_fn=print):
+    """Discover issues/chapters from a series listing page.
+    Returns issues in the exact order they appear on the page (typically newest first)."""
     log_fn("Discovering issues from: " + series_url)
     resp = session.get(series_url)
     resp.raise_for_status()
     soup = BeautifulSoup(resp.text, "html.parser")
     links = []
     if link_sel:
+        # Use the exact selector provided — no fallback
         links = soup.select(link_sel)
     else:
+        # Try common selectors in priority order
         for sel in ["table.listing a", ".chapter-list a", ".list-chapter a",
                     "#chapterlist a", ".chapters a", ".issue-list a"]:
             links = soup.select(sel)
             if links:
                 break
-    if not links:
-        all_links = soup.find_all("a", href=True)
-        pattern = re.compile(r'(issue|chapter|episode)[\s\-_/]?\d', re.IGNORECASE)
-        links = [a for a in all_links if pattern.search(a.get("href", "") + a.get_text())]
+        # Last resort: regex match on all links
+        if not links:
+            all_links = soup.find_all("a", href=True)
+            pattern = re.compile(r'(issue|chapter|episode)[\s\-_/]?\d', re.IGNORECASE)
+            links = [a for a in all_links if pattern.search(a.get("href", "") + a.get_text())]
     seen = set()
     issues = []
     for link in links:
@@ -560,11 +576,8 @@ def discover_issues(series_url, link_sel, session, log_fn=print):
         if full_url not in seen:
             seen.add(full_url)
             issues.append({"title": title, "url": full_url})
-    if len(issues) >= 2:
-        n0 = _extract_issue_number(issues[0]["title"])
-        n1 = _extract_issue_number(issues[-1]["title"])
-        if n0 is not None and n1 is not None and n0 > n1:
-            issues.reverse()
+    # Keep the original page order — don't reverse.
+    # The page lists issues as they appear (usually newest first).
     log_fn("Found {} issues".format(len(issues)))
     return issues
 
@@ -775,12 +788,166 @@ def do_export(images, fmt_key, output_dir, base_name, log_fn=print):
         export_cbz(images, str(Path(output_dir) / (base_name + ".cbz")), log_fn)
 
 
+def _apply_url_params(url, quality="hq", suffix=""):
+    """Apply quality and extra suffix parameters to a URL."""
+    # Set quality
+    if "quality=" in url:
+        url = re.sub(r'quality=\w+', 'quality=' + quality, url)
+    else:
+        sep = "&" if "?" in url else "?"
+        url += sep + "quality=" + quality
+    # Append extra suffix
+    if suffix:
+        sep = "&" if "?" in url else "?"
+        url += sep + suffix.lstrip("&?")
+    return url
+
+
 def sanitize_filename(name):
     name = re.sub(r'[<>:"/\\|?*]', '_', name)
     return re.sub(r'\s+', ' ', name).strip()[:200]
 
 
 # ── GUI ───────────────────────────────────────────────────────────────────────
+
+STATUS_COLORS = {
+    "pending":  "#d0d0d0",
+    "active":   "#4a9eff",
+    "done":     "#3dcc6e",
+    "failed":   "#e05555",
+    "skipped":  "#888888",
+}
+
+
+class BatchProgressBar(tk.Frame):
+    """Segmented progress bar where each segment represents one issue."""
+
+    def __init__(self, parent, bar_height=22):
+        super().__init__(parent)
+        self._bar_height = bar_height
+        self._titles = []
+        self._statuses = []
+
+        # Summary label
+        self.summary = ttk.Label(self, text="", font=("Helvetica", 11))
+        self.summary.pack(fill="x", pady=(0, 2))
+
+        # Canvas for segments
+        self.canvas = tk.Canvas(self, height=bar_height, highlightthickness=0,
+                                bg="#f0f0f0", relief="sunken", borderwidth=1)
+        self.canvas.pack(fill="x")
+        self.canvas.bind("<Configure>", lambda e: self._redraw())
+        self.canvas.bind("<Motion>", self._on_hover)
+        self.canvas.bind("<Leave>", self._on_leave)
+
+        # Tooltip
+        self._tooltip = None
+        self._tooltip_label = None
+
+    def set_issues(self, titles):
+        """Initialize the bar with issue titles, all pending."""
+        self._titles = list(titles)
+        self._statuses = ["pending"] * len(titles)
+        self._update_summary()
+        self._redraw()
+
+    def set_status(self, idx, status):
+        """Update status of one segment: pending/active/done/failed/skipped."""
+        if 0 <= idx < len(self._statuses):
+            self._statuses[idx] = status
+            self._update_summary()
+            self._redraw()
+
+    def clear(self):
+        """Reset the bar."""
+        self._titles = []
+        self._statuses = []
+        self.summary.configure(text="")
+        self.canvas.delete("all")
+
+    def _update_summary(self):
+        if not self._statuses:
+            self.summary.configure(text="")
+            return
+        total = len(self._statuses)
+        done = self._statuses.count("done")
+        active = self._statuses.count("active")
+        failed = self._statuses.count("failed")
+        skipped = self._statuses.count("skipped")
+        parts = []
+        parts.append("{}/{} completed".format(done, total))
+        if active:
+            parts.append("{} in progress".format(active))
+        if failed:
+            parts.append("{} failed".format(failed))
+        if skipped:
+            parts.append("{} skipped".format(skipped))
+        self.summary.configure(text="  ".join(parts))
+
+    def _redraw(self):
+        c = self.canvas
+        c.delete("all")
+        n = len(self._statuses)
+        if n == 0:
+            return
+        w = c.winfo_width()
+        h = self._bar_height
+        if w < 2:
+            return
+
+        gap = 1 if n < 200 else 0
+        total_gaps = gap * (n - 1)
+        seg_w = max(2, (w - total_gaps) / n)
+
+        for i, status in enumerate(self._statuses):
+            x0 = i * (seg_w + gap)
+            x1 = x0 + seg_w
+            color = STATUS_COLORS.get(status, "#d0d0d0")
+            c.create_rectangle(x0, 0, x1, h, fill=color, outline="", width=0)
+
+    def _on_hover(self, event):
+        n = len(self._statuses)
+        if n == 0:
+            self._hide_tooltip()
+            return
+        w = self.canvas.winfo_width()
+        gap = 1 if n < 200 else 0
+        seg_w = max(2, (w - gap * (n - 1)) / n)
+        idx = int(event.x / (seg_w + gap))
+        idx = max(0, min(idx, n - 1))
+
+        title = self._titles[idx] if idx < len(self._titles) else "?"
+        status = self._statuses[idx]
+        text = "{} [{}]".format(title, status)
+        self._show_tooltip(event, text)
+
+    def _show_tooltip(self, event, text):
+        if self._tooltip:
+            self._tooltip_label.configure(text=text)
+            # Reposition
+            x = self.canvas.winfo_rootx() + event.x + 12
+            y = self.canvas.winfo_rooty() + event.y - 28
+            self._tooltip.geometry("+{}+{}".format(x, y))
+            return
+        self._tooltip = tw = tk.Toplevel(self)
+        tw.wm_overrideredirect(True)
+        tw.wm_attributes("-topmost", True)
+        x = self.canvas.winfo_rootx() + event.x + 12
+        y = self.canvas.winfo_rooty() + event.y - 28
+        tw.geometry("+{}+{}".format(x, y))
+        self._tooltip_label = tk.Label(
+            tw, text=text, bg="#333", fg="#eee",
+            font=("Helvetica", 11), padx=6, pady=3, relief="solid", borderwidth=1)
+        self._tooltip_label.pack()
+
+    def _hide_tooltip(self):
+        if self._tooltip:
+            self._tooltip.destroy()
+            self._tooltip = None
+            self._tooltip_label = None
+
+    def _on_leave(self, event):
+        self._hide_tooltip()
 
 
 class App(tk.Tk):
@@ -857,9 +1024,24 @@ class App(tk.Tk):
                                   state="readonly", width=10)
         method_cb.pack(side="left", padx=(4, 0))
 
+        # ── Quality & format row ──
+        qf_frame = ttk.Frame(sel)
+        qf_frame.pack(fill="x", pady=(6, 3))
+        ttk.Label(qf_frame, text="Quality:", width=16, anchor="w").pack(side="left")
+        self.quality_var = tk.StringVar(value="High quality")
+        quality_cb = ttk.Combobox(qf_frame, textvariable=self.quality_var,
+                                   values=QUALITY_OPTIONS, state="readonly", width=14)
+        quality_cb.pack(side="left", padx=(4, 20))
+        ttk.Label(qf_frame, text="Parallel workers:").pack(side="left")
+        self.workers_var = tk.StringVar(value="3")
+        workers_spin = ttk.Spinbox(qf_frame, from_=1, to=8, width=4,
+                                    textvariable=self.workers_var)
+        workers_spin.pack(side="left", padx=(4, 0))
+        ttk.Label(qf_frame, text="(batch mode)", style="Hint.TLabel").pack(side="left", padx=(4, 0))
+
         # ── Export format ──
         fmt_frame = ttk.Frame(sel)
-        fmt_frame.pack(fill="x", pady=(6, 3))
+        fmt_frame.pack(fill="x", pady=(3, 3))
         ttk.Label(fmt_frame, text="Export format:", width=16, anchor="w").pack(side="left")
         self.format_var = tk.StringVar(value="PDF (single file)")
         fmt_cb = ttk.Combobox(fmt_frame, textvariable=self.format_var,
@@ -881,14 +1063,20 @@ class App(tk.Tk):
 
         # ── Action row ──
         act = ttk.Frame(main)
-        act.pack(fill="x", pady=8)
+        act.pack(fill="x", pady=(8, 4))
         self.start_btn = ttk.Button(act, text="  Start Extraction  ",
                                      command=self._on_start)
         self.start_btn.pack(side="left", padx=(0, 8))
         self.cancel_btn = ttk.Button(act, text="Cancel", command=self._on_cancel, state="disabled")
         self.cancel_btn.pack(side="left", padx=(0, 12))
+
+        # Simple progress bar (used for single page mode)
         self.progress = ttk.Progressbar(act, mode="determinate", maximum=100)
         self.progress.pack(side="left", fill="x", expand=True)
+
+        # ── Batch progress bar (segmented, one segment per issue) ──
+        self.batch_progress = BatchProgressBar(main)
+        self.batch_progress.pack(fill="x", pady=(0, 4))
 
         # ── Log ──
         self.log_box = scrolledtext.ScrolledText(
@@ -968,6 +1156,10 @@ class App(tk.Tk):
     def _set_progress(self, fraction):
         self.progress["value"] = fraction * 100
 
+    def _update_issue_status(self, idx, status):
+        """Thread-safe update of one batch progress segment."""
+        self.after(0, lambda: self.batch_progress.set_status(idx, status))
+
     def _get_params(self):
         return {
             "container": self.container_sel.get().strip(),
@@ -978,6 +1170,8 @@ class App(tk.Tk):
             "method": self.method_var.get(),
             "output_dir": self.output_dir.get().strip(),
             "format": FORMAT_KEYS[self.format_var.get()],
+            "quality": QUALITY_KEYS.get(self.quality_var.get(), "hq"),
+            "workers": int(self.workers_var.get() or 3),
         }
 
     def _set_running(self, running):
@@ -1091,17 +1285,16 @@ class App(tk.Tk):
                 for s in result.get("selects", []):
                     name = (s.get("name") or "").lower()
                     opts = s.get("options", [])
-                    # Auto-select quality
+                    # Auto-select quality — set the GUI dropdown instead of suffix
                     if "quality" in name:
                         for opt in opts:
                             if "high" in opt.lower():
-                                suffix_parts.append("quality=hq")
-                                self._log("  Quality: High quality")
+                                self.quality_var.set("High quality")
+                                self._log("  Quality: High quality (set in dropdown)")
                                 break
-                    # Auto-select reading mode (page-by-page for reliability)
+                    # Reading mode is handled automatically by the extractor
                     if "readtype" in name or "reading" in name:
-                        suffix_parts.append("readType=0")
-                        self._log("  Reading mode: Page-by-page (most reliable)")
+                        self._log("  Reading mode: Page-by-page (automatic)")
                     # Log other dropdowns
                     if name and "quality" not in name and "readtype" not in name:
                         self._log("  Dropdown '{}': {}".format(
@@ -1112,14 +1305,10 @@ class App(tk.Tk):
                     self.url_suffix.delete(0, "end")
                     self.url_suffix.insert(0, "&" + suffix)
 
-                # Set issue range
-                nums = [_extract_issue_number(i["title"]) for i in best_issues]
-                nums = [n for n in nums if n is not None]
-                if nums:
-                    range_str = "{}-{}".format(min(nums), max(nums))
-                    self.issue_range.delete(0, "end")
-                    self.issue_range.insert(0, range_str)
-                    self._log("  Issue range: {}".format(range_str))
+                # Clear issue range — all issues from the page will be processed
+                self.issue_range.delete(0, "end")
+                self._log("  Issues: all {} from page (use range field to filter)".format(
+                    len(best_issues)))
 
                 self.batch_detect_label.configure(
                     text="Done! {} issues, container='{}', {} images on first page".format(
@@ -1164,6 +1353,7 @@ class App(tk.Tk):
             if not url:
                 messagebox.showwarning("Input required", "Enter a page URL.")
                 return
+            self.batch_progress.clear()
             self._set_running(True)
             threading.Thread(target=self._run_single, args=(url,), daemon=True).start()
         else:
@@ -1171,6 +1361,7 @@ class App(tk.Tk):
             if not url:
                 messagebox.showwarning("Input required", "Enter a series URL.")
                 return
+            self.batch_progress.clear()
             self._set_running(True)
             threading.Thread(target=self._run_batch, args=(url,), daemon=True).start()
 
@@ -1200,6 +1391,8 @@ class App(tk.Tk):
     def _run_single(self, url):
         try:
             params = self._get_params()
+            url = _apply_url_params(url, quality=params["quality"])
+
             self._log("\n" + "=" * 50)
             self._log("Extracting: " + url)
             self._set_progress(0.1)
@@ -1225,16 +1418,62 @@ class App(tk.Tk):
         finally:
             self._set_running(False)
 
+    def _process_one_issue(self, issue_info):
+        """Process a single issue: extract images, download, export.
+        Designed to run in a thread pool worker."""
+        idx = issue_info["idx"]
+        issue = issue_info["issue"]
+        url = issue_info["url"]
+        base_name = issue_info["base_name"]
+        params = issue_info["params"]
+        total = issue_info["total"]
+        fmt_name = issue_info["fmt_name"]
+        bar_idx = issue_info.get("bar_idx", idx)
+
+        try:
+            self._update_issue_status(bar_idx, "active")
+            self._log("[{}/{}] Starting: {}".format(idx + 1, total, issue["title"]))
+
+            image_urls = self._extract_images(url, params)
+            if not image_urls:
+                self._log("[{}/{}] No images found, skipping.".format(idx + 1, total))
+                self._update_issue_status(bar_idx, "failed")
+                return False
+
+            self._log("[{}/{}] Downloading {} images...".format(
+                idx + 1, total, len(image_urls)))
+            images = download_images(image_urls, referer=url, log_fn=self._log)
+
+            if images:
+                self._log("[{}/{}] Exporting as {}...".format(idx + 1, total, fmt_name))
+                do_export(images, params["format"], params["output_dir"],
+                          base_name, log_fn=self._log)
+                self._log("[{}/{}] Done! ({} pages)".format(
+                    idx + 1, total, len(images)))
+                self._update_issue_status(bar_idx, "done")
+                return True
+            else:
+                self._log("[{}/{}] Download failed.".format(idx + 1, total))
+                self._update_issue_status(bar_idx, "failed")
+                return False
+        except Exception as e:
+            self._log("[{}/{}] Error: {}".format(idx + 1, total, e))
+            self._update_issue_status(bar_idx, "failed")
+            return False
+
     def _run_batch(self, series_url):
         try:
             params = self._get_params()
-            delay = float(self.batch_delay.get() or 2)
             suffix = self.url_suffix.get().strip()
             range_str = self.issue_range.get().strip()
+            workers = params["workers"]
+            quality = params["quality"]
+            fmt_name = self.format_var.get()
 
             if not self._discovered_issues:
                 session = requests.Session()
-                session.headers["User-Agent"] = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
+                session.headers["User-Agent"] = (
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
                 self._discovered_issues = discover_issues(
                     series_url, params["link_sel"], session, log_fn=self._log)
 
@@ -1251,48 +1490,91 @@ class App(tk.Tk):
                         if n is not None and start <= n <= end:
                             filtered.append(iss)
                     issues = filtered
-                    self._log("Filtered to {} issues (range {}-{})".format(len(issues), start, end))
+                    self._log("Filtered to {} issues (range {}-{})".format(
+                        len(issues), start, end))
 
             if not issues:
                 self._log("No issues to process!")
                 return
 
-            successes = 0
+            # Initialize the segmented progress bar with ALL issues
+            bar_titles = [iss["title"] for iss in issues]
+            self.after(0, lambda: self.batch_progress.set_issues(bar_titles))
+
+            # Build work items, mark skipped issues on the bar
+            work_items = []
+            skipped = 0
+            fmt_ext = {"pdf_single": ".pdf", "pdf_multi": "", "jpg": "",
+                       "png": "", "docx": ".docx", "html": "", "cbz": ".cbz"}
+            ext = fmt_ext.get(params["format"], ".pdf")
+
             for idx, issue in enumerate(issues):
-                if self._cancel:
-                    self._log("[!] Cancelled.")
-                    break
-
-                self._set_progress(idx / len(issues))
-                url = issue["url"]
-                if suffix:
-                    sep = "&" if "?" in url else "?"
-                    url += sep + suffix.lstrip("&?")
-
+                url = _apply_url_params(issue["url"], quality=quality, suffix=suffix)
                 title = sanitize_filename(issue["title"])
-                base_name = "{:03d}_{}".format(idx + 1, title)
+                base_name = title
 
-                self._log("\n" + "=" * 50)
-                self._log("[{}/{}] {}".format(idx + 1, len(issues), issue["title"]))
-
-                image_urls = self._extract_images(url, params)
-                if not image_urls:
-                    self._log("No images found, skipping.")
+                # Check if output already exists
+                out_check = (Path(params["output_dir"]) / (base_name + ext)
+                             if ext else Path(params["output_dir"]) / base_name)
+                if out_check.exists():
+                    self._log("Skipping (exists): {}".format(base_name))
+                    self._update_issue_status(idx, "skipped")
+                    skipped += 1
                     continue
 
-                images = download_images(image_urls, referer=url, log_fn=self._log)
-                if images:
-                    self._log("Exporting as {}...".format(self.format_var.get()))
-                    do_export(images, params["format"], params["output_dir"],
-                              base_name, log_fn=self._log)
-                    successes += 1
+                work_items.append({
+                    "idx": idx,
+                    "bar_idx": idx,  # position in the progress bar
+                    "issue": issue,
+                    "url": url,
+                    "base_name": base_name,
+                    "params": params,
+                    "total": len(issues),
+                    "fmt_name": fmt_name,
+                })
 
-                if idx < len(issues) - 1:
-                    self._log("Waiting {}s...".format(delay))
-                    time.sleep(delay)
+            if not work_items:
+                self._log("All issues already exported!")
+                return
 
-            self._set_progress(1.0)
-            self._log("\nDone! {}/{} succeeded.".format(successes, len(issues)))
+            self._log("\n" + "=" * 50)
+            self._log("Processing {} issues with {} parallel workers...".format(
+                len(work_items), workers))
+            if skipped:
+                self._log("({} already exported, skipped)".format(skipped))
+            self._log("=" * 50)
+
+            successes = 0
+            failures = 0
+
+            with ThreadPoolExecutor(max_workers=workers) as executor:
+                futures = {
+                    executor.submit(self._process_one_issue, item): item
+                    for item in work_items
+                }
+
+                for future in as_completed(futures):
+                    if self._cancel:
+                        self._log("[!] Cancelling... waiting for active workers to finish.")
+                        executor.shutdown(wait=False, cancel_futures=True)
+                        break
+
+                    item = futures[future]
+                    try:
+                        success = future.result()
+                        if success:
+                            successes += 1
+                        else:
+                            failures += 1
+                    except Exception as e:
+                        failures += 1
+                        self._update_issue_status(item["bar_idx"], "failed")
+                        self._log("[!] Worker error for {}: {}".format(
+                            item["issue"]["title"], e))
+
+            self._log("\n" + "=" * 50)
+            self._log("Batch complete! {} succeeded, {} failed, {} skipped.".format(
+                successes, failures, skipped))
             self._log("Output: {}".format(params["output_dir"]))
         except Exception as e:
             self._log("[!] Error: {}".format(e))
